@@ -1,54 +1,47 @@
-# Firewall HA: Notes on Getting Failover Right
+# Firewall HA — what actually breaks it
 
-I wrote this up because I keep running into the same problem across different environments — someone configures HA, sees the green "synchronized" status, and assumes the job is done. Then six months later there's an actual failure and it doesn't behave the way anyone expected. This is what I've learned about closing that gap, mostly on Palo Alto pairs.
+At every place I've worked, HA gets set up once and nobody touches it again. The dashboard shows "synchronized," everyone assumes it's fine. But "synchronized" just means the two firewalls agree on their current state right now. It doesn't tell you what happens when one of them actually fails.
 
-## Active/Standby or Active/Active — how I actually decide
+## Active/Standby vs Active/Active — how I choose
 
-It's tempting to just pick whichever the vendor recommends by default, but the real question is: can this environment tolerate asymmetric routing?
+I usually go with Active/Standby, even though one firewall just sits idle. Here's why: in Active/Active, traffic can leave through one firewall and come back through the other. The firewall sees that returning traffic as unfamiliar and blocks it. That's a real problem to debug at 2am when only some users are affected.
 
-If the answer is no — think financial services links, anything compliance-heavy — go Active/Standby. It's boring, and that's the point. One unit is active, the other sits idle ready to take over, and there's no risk of return traffic taking a different path than the outbound flow.
+Active/Active is worth it when you truly need both firewalls handling traffic, not just one sitting as backup. But it comes with more setup work — session syncing, floating IPs, extra care with routing. For anything connected to financial systems, I stick with Active/Standby. Simpler is safer there.
 
-Active/Active is worth the extra complexity when you actually need both units passing traffic — better hardware utilization, but now you're managing session sync tuning and floating IPs, and asymmetric routing becomes a real risk instead of a non-issue. I've run both. Active/Standby is what I reach for by default unless there's a specific reason not to.
+## HA1 and HA2 — two links, two jobs
 
-## The two links that actually matter
+There are two connections between the pair of firewalls, and people often confuse them:
 
-There are two connections between the pair, and mixing them up is a common source of confusion:
+- **HA1** is the heartbeat. It just answers one question: is the other firewall alive?
+- **HA2** carries the session data. This is what lets a failover happen without dropping every active connection.
 
-- **HA1 (control link)** — this is the heartbeat. It's how each unit knows the other is alive.
-- **HA2 (data link)** — this is session state sync. It's the reason a failover doesn't just drop every active connection.
+If HA1 goes down and both firewalls think the other one died, they can both try to become "active" at the same time. That's called split-brain, and it's messy to fix once it happens live.
 
-Rough picture of the setup:
+A simple layout looks like this:
 
 ```
-   ISP-A                              ISP-B
-     |                                  |
- [Firewall 1] === HA1 (heartbeat) === [Firewall 2]
- (active)     === HA2 (session sync) === (standby)
-     |                                  |
-      \________  Core Switch  ________/
-                     |
-              Internal network
+ISP-A --- Firewall 1 (active) ===HA1/HA2=== Firewall 2 (standby) --- ISP-B
+                |                                    |
+                +--------------- Core switch ---------+
+                                 |
+                            Internal network
 ```
 
-Also worth setting up: path/link monitoring so a failure *downstream* of the firewall (an upstream ISP link going down, for example) also triggers failover — not just a dead firewall unit.
+One more thing worth setting up: path monitoring. I've seen cases where both firewalls were perfectly healthy, but an internet link upstream went down — and nothing failed over, because only the firewall's own health was being checked, not the path beyond it.
 
-## Testing it properly — the part everyone skips
+## How I actually test it
 
-"Unplug the cable and see what happens" is a start, but it only tests one failure mode. The ones I actually run through:
+Just unplugging a cable and watching doesn't tell you much. Here's what I check instead:
 
-1. Kill only the control link (HA1) — confirm you don't get split-brain, where both units decide they're active at the same time
-2. Kill only the data link (HA2) — confirm sessions degrade instead of silently dropping
-3. Power off the active unit entirely — and actually time the failover against whatever SLA you're working to, don't assume
-4. Simulate a downstream path failure, not just a firewall failure — this is the one most setups miss
-5. Run a long-lived session (a file transfer works well) plus a continuous ping through the failover, so you get a real number for packet loss instead of a guess
+1. Disconnect only HA1 (not the whole firewall) — check whether split-brain happens
+2. Disconnect only HA2 — check whether sessions drop or just slow down
+3. Power off the active firewall completely — and actually time the failover against the SLA target, don't just assume it's fast enough
+4. Simulate a failure on the path beyond the firewall, not the firewall itself — this is the one most people forget to test
+5. Run a long file transfer and a steady ping through the whole failover — this gives you a real number for how much was lost, instead of a guess
 
-## Things that have actually bitten people
+## Common problems I've run into
 
-- Control link drops, gets misread as a full peer failure, both units go active — split-brain, and it's a mess to untangle in production
-- In Active/Active, return traffic takes a different path than it went out, firewall sees it as invalid, drops it
-- Session table sync falls behind under real load even though it looked fine in a quiet test window — this one only shows up under production traffic, not test traffic
-- Firmware upgrades change failover timing behavior in ways that don't always make it into the release notes — re-test after every upgrade, don't assume last quarter's numbers still hold
+- **Firmware updates change failover speed** sometimes, and it's not always mentioned clearly in the release notes. So numbers you tested last quarter might not hold true after an update.
+- **Session syncing can fall behind under real traffic**, even if it looked fine during a quiet test. That's the tricky part about testing HA — a test never fully matches real production load.
 
-## Bottom line
-
-HA that's never been tested isn't HA, it's a config file you're hoping works. The test matters more than the configuration.
+None of this is complicated. It really just comes down to one thing: is your HA setup something you've actually made fail on purpose and watched recover, or is it just a config you're hoping works?
